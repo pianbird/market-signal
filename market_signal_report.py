@@ -7,6 +7,8 @@ import argparse
 import datetime
 import subprocess
 import requests
+
+from notifier import send_notification
 import xml.etree.ElementTree as ET
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple
@@ -208,26 +210,8 @@ def get_intraday_volume_multiplier(now_dt: Optional[datetime.datetime] = None) -
 
 
 def send_telegram_message(text: str, chat_id: str = MY_CHAT_ID) -> bool:
-    """텔레그램 메시지 발송 유틸리티"""
-    if not MY_BOT_TOKEN or not chat_id:
-        print("ℹ️ 텔레그램 토큰 또는 Chat ID가 설정되지 않아 콘솔 출력만 수행합니다.")
-        return False
-    url = f"https://api.telegram.org/bot{MY_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text[:4000],
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        res = requests.post(url, data=payload, timeout=10)
-        if res.status_code == 200:
-            return True
-        print(f"⚠️ 텔레그램 발송 실패 ({res.status_code}): {res.text}")
-        return False
-    except Exception as e:
-        print(f"⚠️ 텔레그램 통신 오류: {e}")
-        return False
+    """알림 발송 (.env에 NTFY_TOPIC이 있으면 ntfy, 없으면 텔레그램). 이름은 호출부 호환을 위해 유지."""
+    return send_notification(text, MY_BOT_TOKEN, chat_id)
 
 
 def upload_excel_to_gdrive(file_path: str, custom_filename: Optional[str] = None) -> Optional[str]:

@@ -3,6 +3,8 @@ import sys
 import html
 import datetime
 import requests
+
+from notifier import send_notification
 import xml.etree.ElementTree as ET
 import pandas as pd
 
@@ -199,19 +201,9 @@ def build_intraday_report() -> str:
 
 
 def send_telegram(text: str) -> None:
-    if not MY_BOT_TOKEN or not MY_CHAT_ID:
-        print("ℹ️ 텔레그램 설정이 없어 콘솔 출력만 수행합니다.")
-        return
-    url = f"https://api.telegram.org/bot{MY_BOT_TOKEN}/sendMessage"
-    try:
-        res = requests.post(url, data={"chat_id": MY_CHAT_ID, "text": text[:4000], "parse_mode": "HTML"}, timeout=10)
-        if res.status_code == 200:
-            print("✅ 텔레그램 발송 완료!")
-        else:
-            print(f"⚠️ 텔레그램 발송 실패 ({res.status_code}): {res.text}")
-    except Exception as e:
-        print(f"⚠️ 텔레그램 통신 오류: {e}")
-
+    """알림 발송 (.env에 NTFY_TOPIC이 있으면 ntfy, 없으면 텔레그램). 이름은 호출부 호환을 위해 유지."""
+    if send_notification(text, MY_BOT_TOKEN, MY_CHAT_ID):
+        print("✅ 알림 발송 완료!")
 
 
 if __name__ == "__main__":
