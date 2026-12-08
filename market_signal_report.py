@@ -84,6 +84,9 @@ EMA40_SLOPE_THRESHOLD = 0.15      # 5일 EMA40 기울기 임계값 (±0.15%)
 EMA40_OVERHEAT_DISPARITY = 104.0  # 이격도 104% 초과는 단기 과열 주의
 
 SCHEDULE_TIMES = ["10:00", "13:00", "15:00"]
+# 정기 브리핑 중 Gemini AI 조언을 붙일 시각 (.env AI_BRIEFING_TIMES, 쉼표 구분 예: "13:00" 또는 "10:00,13:00,15:00").
+# 비어 있으면 AI 없음 (기존과 같음). SCHEDULE_TIMES에 없는 시각은 무시.
+AI_BRIEFING_TIMES = [t.strip() for t in os.environ.get("AI_BRIEFING_TIMES", "").split(",") if t.strip() in SCHEDULE_TIMES]
 STATE_FILE = os.path.join(BASE_DIR, "position_state.json")
 
 # 8대 ETF 유니버스 표준 정의
@@ -1777,6 +1780,7 @@ def run_daemon_mode() -> None:
     print("=" * 65)
     print("🤖 [장중 통합 봇 데몬 가동 시작]")
     print(f"   • 평일 자동 브리핑 시각: {', '.join(SCHEDULE_TIMES)}")
+    print(f"   • AI 조언 포함 시각: {', '.join(AI_BRIEFING_TIMES) or '없음'}")
     print("   • 실시간 대화형 명령어: /분석, /ai분석, /포지션, /상태")
     print("=" * 65)
 
@@ -1786,6 +1790,7 @@ def run_daemon_mode() -> None:
     send_telegram_message(
         "🟢 <b>[통합 마켓시그널 봇 데몬 가동]</b>\n"
         f"• <b>정기 자동 브리핑:</b> 평일 {', '.join(SCHEDULE_TIMES)}\n"
+        f"• <b>AI 조언 포함:</b> {', '.join(AI_BRIEFING_TIMES) or '없음'}\n"
         "• <b>명령어 안내:</b> <code>/분석</code>, <code>/ai분석</code>, <code>/포지션</code>, <code>/상태</code>"
     )
 
@@ -1804,7 +1809,10 @@ def run_daemon_mode() -> None:
                         sent_today.append(hhmm_str)
                     else:
                         print(f"\n⏰ [{today_str} {hhmm_str}] 정기 장중 분석 리포트 자동 발송 중...")
-                        report_txt = build_intraday_report(trigger_label=f"{hhmm_str} 정기 브리핑")
+                        with_ai = hhmm_str in AI_BRIEFING_TIMES
+                        report_txt = build_intraday_report(
+                            trigger_label=f"{hhmm_str} 정기 브리핑" + (" (AI 조언 포함)" if with_ai else ""),
+                            include_ai=with_ai)
                         send_telegram_message(report_txt)
                         sent_today.append(hhmm_str)
 
