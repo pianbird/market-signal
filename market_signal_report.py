@@ -42,6 +42,11 @@ MY_BOT_TOKEN = os.environ.get("MY_BOT_TOKEN", "")
 MY_CHAT_ID = os.environ.get("MY_CHAT_ID", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# AI 조언 제공자 (.env AI_PROVIDER: gemini | claude, 기본 gemini). claude는 ANTHROPIC_API_KEY 또는 ant auth login 프로필 사용
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").strip().lower()
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "medium")  # low | medium | high | xhigh | max
+AI_LABEL = "Claude" if AI_PROVIDER == "claude" else "Gemini"
 
 NOTION_API_KEY = os.environ.get("NOTION_API_KEY", "")
 NOTION_DATABASE_ID = os.environ.get("NOTION_DATABASE_ID", "")
@@ -84,7 +89,7 @@ EMA40_SLOPE_THRESHOLD = 0.15      # 5일 EMA40 기울기 임계값 (±0.15%)
 EMA40_OVERHEAT_DISPARITY = 104.0  # 이격도 104% 초과는 단기 과열 주의
 
 SCHEDULE_TIMES = ["10:00", "13:00", "15:00"]
-# 정기 브리핑 중 Gemini AI 조언을 붙일 시각 (.env AI_BRIEFING_TIMES, 쉼표 구분 예: "13:00" 또는 "10:00,13:00,15:00").
+# 정기 브리핑 중 AI 조언(AI_PROVIDER)을 붙일 시각 (.env AI_BRIEFING_TIMES, 쉼표 구분 예: "13:00" 또는 "10:00,13:00,15:00").
 # 비어 있으면 AI 없음 (기존과 같음). SCHEDULE_TIMES에 없는 시각은 무시.
 AI_BRIEFING_TIMES = [t.strip() for t in os.environ.get("AI_BRIEFING_TIMES", "").split(",") if t.strip() in SCHEDULE_TIMES]
 STATE_FILE = os.path.join(BASE_DIR, "position_state.json")
@@ -687,6 +692,89 @@ def calculate_indicators_and_signals(df: pd.DataFrame, vol_mult: float = 1.0, co
 
 
 
+# AI 조언 길이 상한 (공백 포함 글자 수). 프롬프트 지시 + 초과분 코드에서 자름
+AI_ADVICE_MAX_CHARS = 600
+
+
+def build_advice_prompt(report_text: str) -> str:
+    """AI 실전 조언 프롬프트 (Gemini·Claude 공통).
+    규칙은 mokgye 자동매매 정본 docs/strategy_rules.md (1장 3-트랙, 2장 A8·B2, 2026-12 기준)와 같게 유지한다.
+    정본이 바뀌면 이 문구도 같이 고친다."""
+    return (
+        "당신은 대한민국 ETF 3-트랙 자동매매(mokgye) 규칙을 그대로 적용하는 판정 보조자입니다.\n"
+        "아래 [정본 규칙]과 [실시간 리포트 데이터]만으로 지금 시점의 트랙별 판정을 짧게 정리하세요.\n\n"
+        "[정본 규칙]\n"
+        "용어: 이격 = 종가/40EMA x 100. Slope5 = 40EMA 5일 기울기(%). 2일 이탈 = 전일·당일 종가가 모두 40EMA 아래. "
+        "2일 회복 = 전일·당일 종가가 모두 40EMA 위.\n"
+        "라벨 인정: '상승트렌드 +'·'하락트렌드 +'에 (확정)이 붙거나 접미사가 없으면 인정. (장중예상)은 조회 시각 13:00 이후에만 인정. "
+        "캔들상승/캔들하락(거래량미달)·해당없음은 불인정. 아래 상승+/하락+는 인정된 라벨만 뜻한다.\n"
+        "신규 진입 (그 트랙 미보유, 조건 모두 충족):\n"
+        "- T1 KOSPI 롱 (KODEX 200, 비중 50%): (1) KODEX 200 상승+ (2) Slope5 >= +0.15 (3) 이격 <= 115.0\n"
+        "- T2 KOSDAQ 롱 (KODEX 코스닥150, 비중 30%): (1) 상승+ (2) Slope5 > 0 (3) 이격 <= 104.0\n"
+        "- T3 KOSPI 인버스 (KODEX 인버스, 비중 30%): (1) 4종 대칭: KODEX 200·TIGER 200 종가 < 40EMA, "
+        "KODEX 인버스·TIGER 인버스 종가 > 40EMA (2) KODEX 200 종가 < 40EMA 그리고 Slope5 < 0 "
+        "(3) KODEX 인버스 상승+ 또는 KODEX 200 하락+ (4) KODEX 인버스 이격 <= 105.0 "
+        "(5) 패닉 아님. 패닉 = KODEX 200 이격 <= 88.5 또는 KODEX 인버스 이격 >= 111.0 (패닉이면 신규 진입 금지)\n"
+        "청산 (보유 중, 진입보다 먼저 평가, 동시에 맞으면 앞 순서 하나만, 모두 전량 매도 단 4만 절반):\n"
+        "1. 그 종목 40EMA 2일 이탈 (전 트랙)\n"
+        "2. T3 패닉 / T2 KODEX 코스닥150 이격 >= 109.0\n"
+        "3. 타임스톱: 보유 거래일 T1 60일, T2·T3 20일\n"
+        "4. T1 KODEX 200 이격 >= 120.0이면 절반 익절 (포지션당 1회). T3는 패닉 익절만 있고 단계 익절 없음\n"
+        "재매수: T1·T2만, 직전 청산이 40EMA 2일 이탈일 때 2일 회복 + Slope5 > 0 + 이격 <= 103.0(T2 104.0), 같은 종목 월 2회. T3 재매수 없음.\n"
+        "포트폴리오: 최대 동시 2종목, KODEX 200과 KODEX 인버스 동시 보유 금지, 현금 20% 이상 유지, 추가 매수(피라미딩) 금지, "
+        "하루 주문 3회(청산 매도는 예외), 같은 날 매수 우선순위 T1 -> T3 -> T2.\n"
+        "판정 시각: 10·13·15시. 40EMA 2일 이탈 청산과 타임스톱은 15시 이후에만 판정. "
+        "최대 손실 -1.5%는 목표일 뿐 규칙이 아님.\n\n"
+        "[실시간 리포트 데이터]\n"
+        f"{report_text}\n\n"
+        "[작성 지침]\n"
+        "- 판정 근거는 [정본 규칙]과 리포트 끝의 [AI 판정용 원자료]다. 리포트 본문의 '3-트랙 판정 (정본)'도 같은 규칙으로 계산한 값이니 "
+        "그와 어긋나는 판정을 내지 말고, 어긋나 보이면 원자료를 다시 확인해 이유를 한 줄로 적는다.\n"
+        "- 규칙에 없는 매매 권고(분할 진입, 임의 손절선·목표가, 비중 조절 등)를 만들지 않는다.\n"
+        "- 데이터로 확인할 수 없는 조건은 '확인 불가'로 쓰고 충족으로 보지 않는다. 보유 여부는 모르므로 청산은 '보유 시'로 쓴다.\n"
+        "- 형식: 서론·인사·맺음말 없이 아래 세 덩어리만 쓴다.\n"
+        "  국면: 1줄\n"
+        "  T1: 1줄 / T2: 1줄 / T3: 1줄 — 각각 '진입 가능' 또는 '진입 불가(미충족 조건 번호)'와, 보유 시 해당 청산 경고가 있으면 덧붙임\n"
+        "  주의: 1줄 (없으면 생략)\n"
+        f"- 분량: 공백 포함 {AI_ADVICE_MAX_CHARS}자 이내를 반드시 지킨다. 넘을 것 같으면 설명을 빼고 판정과 조건 번호만 남긴다.\n"
+        "- 마크다운 굵은 글씨(**), 제목 기호(#), 표는 쓰지 않는다.\n"
+    )
+
+
+def build_ai_facts(dfs: dict, now_dt: "datetime.datetime", is_market_open: bool) -> str:
+    """AI에만 넘기는 판정용 원자료 (텔레그램 리포트에는 넣지 않음).
+    리포트 본문에는 TIGER 200·TIGER 인버스가 시그널 없을 때 빠지고 전일 위치도 없어서, T3 ① 4종 대칭과 2일 이탈을 확인할 수 있게 한다."""
+    rows = [("069500", "KODEX 200"), ("102110", "TIGER 200"), ("114800", "KODEX 인버스"),
+            ("123310", "TIGER 인버스"), ("229200", "KODEX 코스닥150")]
+    lines = [f"[AI 판정용 원자료] 조회 {now_dt.strftime('%H:%M')} "
+             + ("(장중, 당일 값은 현재가 기준)" if is_market_open else "(마감 확정)")]
+    for code, name in rows:
+        df = dfs.get(code)
+        if df is None or len(df) < 2:
+            lines.append(f"- {name}: 데이터 없음")
+            continue
+        r0, r1 = df.iloc[-1], df.iloc[-2]
+        pos0 = "위" if r0["종가"] > r0["MA40"] else "아래"
+        pos1 = "위" if r1["종가"] > r1["MA40"] else "아래"
+        lines.append(
+            f"- {name}: 종가 {r0['종가']:,.0f} / 40EMA {r0['MA40']:,.1f} ({pos0}, 전일 {pos1}) | "
+            f"이격 {r0['MA40_Disparity']:.2f} | Slope5 {r0['MA40_Slope5']:+.2f} | 라벨 {r0['시장트렌드_시그널']}"
+        )
+    return "\n".join(lines)
+
+
+def clip_advice(text: str, limit: int = AI_ADVICE_MAX_CHARS) -> str:
+    """지시를 넘긴 응답은 줄 단위로 잘라 상한 근처로 맞춘다 (텔레그램 길이 보호)."""
+    if len(text) <= limit:
+        return text
+    out = ""
+    for line in text.splitlines():
+        if len(out) + len(line) + 1 > limit:
+            break
+        out += line + "\n"
+    return (out.rstrip() or text[:limit]) + "\n...(길이 제한으로 줄임)"
+
+
 def generate_gemini_advice(report_text: str) -> str:
     """
     구글 Gemini API(gemini-2.5-flash)를 연동하여 10년 통계 기반 실전 장세 대응 조언을 생성합니다.
@@ -700,34 +788,7 @@ def generate_gemini_advice(report_text: str) -> str:
         from google import genai
         client = genai.Client(api_key=GEMINI_API_KEY)
 
-        prompt = (
-            "당신은 대한민국 ETF 시장의 10년 통계 데이터와 40EMA(지수이동평균) 트렌드 필터링 시스템을 완벽히 마스터한 퀀트 수석 트레이더입니다.\n"
-            "아래 제공된 '8대 ETF 실시간 주가 분석 리포트'를 바탕으로, 당사의 [10년 검증 3-트랙 핵심 규칙]에 엄격히 입각하여 "
-            "개인 투자자가 지금 당장 취해야 할 가장 냉철하고 명확한 실전 포지션 대응 조언을 작성하세요.\n\n"
-            "[10년 검증 3-트랙 핵심 규칙]\n"
-            "① KOSPI 정방향 (069500 KODEX 200, 102110 TIGER 200):\n"
-            "   - 진입: 40EMA 5일 기울기 ≥+0.15% 및 이격도 ≤115% 진입\n"
-            "   - 손절: 40EMA 2일 연속 이탈 시 전량 칼손절 및 현금화\n"
-            "   - 과열: 이격도 ≥120% 시 50% 분할 익절\n"
-            "② KOSDAQ 정방향 (229200 KODEX 코스닥150, 232080 TIGER 코스닥150):\n"
-            "   - 진입: 40EMA 5일 기울기 ≥+0.15% 및 이격도 ≤104% 초입만 20일 단기 스윙 진입\n"
-            "   - 추격 금지: 이격도 108% 초과 시 신규 추격 매수 절대 금지\n"
-            "   - 익절/손절: 이격도 ≥109% 상투권 전량 익절, 40EMA 2일 연속 이탈 시 전량 손절\n"
-            "③ KOSPI 인버스 (114800 KODEX 인버스, 123310 TIGER 인버스):\n"
-            "   - 진입: 4대교차 하락 & 이격도 ≤105% 초입만 20일 진입\n"
-            "   - 패닉 익절: 지수(KOSPI 200) 이격도 ≤88.5% 또는 인버스 이격도 ≥111.0% 패닉 도달 시 즉시 전량 익절 및 추격 매수 절대 금지\n"
-            "④ 정방향 하락세 + 인버스 과열 시:\n"
-            "   - 무리한 포지션 진입을 금지하고 100% 현금 관망 유지\n\n"
-            "[실시간 리포트 데이터]\n"
-            f"{report_text}\n\n"
-            "[작성 지침]\n"
-            "- 서론/인사말 없이 직관적인 불릿포인트 요약 형태로 작성할 것\n"
-            "- 1. 시장 국면 총평 (현재 장세 판정 및 40EMA 방향성 요약)\n"
-            "- 2. 트랙별 실전 포지션 대응 지침 (KOSPI 정방향, KOSDAQ 정방향, KOSPI 인버스별 매수/보유/손절/익절/관망 명시)\n"
-            "- 3. 오늘의 핵심 주의사항 (추격 매수 금지 구간, 손절 기준가 등)\n"
-            "- 분량은 전체 텔레그램 메시지 길이 제한을 고려하여 핵심 위주로 공백 포함 500~800자 내외로 간결하게 작성할 것\n"
-            "- 마크다운 굵은 글씨(**)는 일절 사용하지 말 것\n"
-        )
+        prompt = build_advice_prompt(report_text)
 
         model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         try:
@@ -746,7 +807,7 @@ def generate_gemini_advice(report_text: str) -> str:
                 raise model_err
 
         raw_advice = response.text or ""
-        clean_advice = raw_advice.replace("**", "").strip()
+        clean_advice = clip_advice(raw_advice.replace("**", "").strip())
         escaped_advice = html.escape(clean_advice)
 
         header = "🤖 <b>[Gemini AI 10년 통계 기반 실전 대응 조언]</b>"
@@ -756,11 +817,197 @@ def generate_gemini_advice(report_text: str) -> str:
         return f"⚠️ <b>[Gemini AI 실전 조언 생성 실패]</b> {html.escape(str(e))}"
 
 
+def generate_claude_advice(report_text: str) -> str:
+    """
+    Anthropic Claude API로 같은 프롬프트의 실전 장세 대응 조언을 생성합니다 (출력 형식은 Gemini와 같음).
+    - 모델 CLAUDE_MODEL (기본 claude-opus-5-5), 깊이 CLAUDE_EFFORT (기본 medium)
+    - 안전 분류기 거절 시 서버 측 fallback(default)으로 다른 모델이 이어서 응답
+    """
+    try:
+        import anthropic
+    except ImportError:
+        return "⚠️ <b>[Claude AI 조언 알림]</b> anthropic 라이브러리가 설치되지 않았습니다 (pip install anthropic)."
+
+    try:
+        client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 또는 ant auth login 프로필
+        response = client.beta.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=16000,
+            output_config={"effort": CLAUDE_EFFORT},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{"role": "user", "content": build_advice_prompt(report_text)}],
+        )
+        if response.stop_reason == "refusal":
+            return "⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> 요청이 거절되었습니다."
+
+        raw_advice = "".join(b.text for b in response.content if b.type == "text")
+        clean_advice = raw_advice.replace("**", "").strip()
+        if not clean_advice:
+            return "⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> 응답 본문이 비어 있습니다."
+        if response.stop_reason == "max_tokens":
+            clean_advice += "\n...(응답 길이 제한으로 잘림)"
+        clean_advice = clip_advice(clean_advice)
+        escaped_advice = html.escape(clean_advice)
+
+        header = "🤖 <b>[Claude AI 10년 통계 기반 실전 대응 조언]</b>"
+        return f"{header}\n\n{escaped_advice}"
+
+    except anthropic.AuthenticationError:
+        return "⚠️ <b>[Claude AI 조언 알림]</b> ANTHROPIC_API_KEY가 없거나 유효하지 않아 AI 실전 조언을 생성할 수 없습니다."
+    except anthropic.RateLimitError:
+        return "⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> 호출 한도 초과 (재시도 후에도 실패)."
+    except anthropic.APIStatusError as e:
+        return f"⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> HTTP {e.status_code}: {html.escape(str(e.message))}"
+    except anthropic.APIConnectionError:
+        return "⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> 네트워크 연결 오류."
+    except Exception as e:
+        return f"⚠️ <b>[Claude AI 실전 조언 생성 실패]</b> {html.escape(str(e))}"
+
+
+def generate_ai_advice(report_text: str) -> str:
+    """AI_PROVIDER(.env)에 따라 Claude 또는 Gemini 조언을 생성합니다 (기본 gemini)."""
+    if AI_PROVIDER == "claude":
+        return generate_claude_advice(report_text)
+    return generate_gemini_advice(report_text)
+
+
+# ==============================================================================
+# 3-트랙 정본 판정 (mokgye docs/strategy_rules.md 1장·2장 A8·B2, 2026-12 기준)
+# 리포트 본문(장중·마감)과 AI 프롬프트가 같은 규칙을 쓴다. 정본이 바뀌면 여기와 build_advice_prompt를 같이 고친다.
+# 보유 여부·보유일은 모르므로 신규 진입 판정 + "보유 시" 청산 경고만 낸다 (타임스톱은 판정하지 않음).
+# ==============================================================================
+CANON_T1_SLOPE_MIN = 0.15     # T1 신규 진입 Slope5 >= +0.15
+CANON_T1_DISP_MAX = 115.0
+CANON_T2_DISP_MAX = 104.0
+CANON_T3_DISP_MAX = 105.0
+CANON_PANIC_INDEX_LE = 88.5   # KODEX 200 이격 <= 88.5
+CANON_PANIC_INV_GE = 111.0    # KODEX 인버스 이격 >= 111.0
+CANON_T2_OVERHEAT = 109.0
+CANON_T1_TAKE = 120.0
+
+
+def _canon_label(sig: str, accept_expected: bool) -> str:
+    """시그널 문자열 -> 'UP' / 'DOWN' / ''. (확정)·접미사 없음은 인정, (장중예상)은 accept_expected일 때만, 거래량미달·해당없음은 불인정."""
+    sig = str(sig or "")
+    if "(장중예상)" in sig and not accept_expected:
+        return ""
+    if sig.startswith("상승트렌드 +"):
+        return "UP"
+    if sig.startswith("하락트렌드 +"):
+        return "DOWN"
+    return ""
+
+
+def canon_track_lines(dfs: Dict[str, pd.DataFrame], accept_expected: bool, intraday: bool) -> List[str]:
+    """정본 기준 트랙별 판정 줄 + 종합 결론 줄 (텔레그램 HTML)."""
+    def row(code, back=1):
+        df = dfs.get(code)
+        return None if df is None or len(df) < back else df.iloc[-back]
+
+    def below(r):
+        return r is not None and r["종가"] < r["MA40"]
+
+    def above(r):
+        return r is not None and r["종가"] > r["MA40"]
+
+    def two_day_below(code):
+        return below(row(code, 1)) and below(row(code, 2))
+
+    k200, t200, kinv, tinv, kq = (row(c) for c in ("069500", "102110", "114800", "123310", "229200"))
+    out: List[str] = []
+    entries: List[str] = []
+    exit_note = " (15시 이후 확정)" if intraday else ""
+    lbl = lambda r: _canon_label(r["시장트렌드_시그널"], accept_expected) if r is not None else ""
+
+    def fmt(name, ok, reasons, ok_detail, warn):
+        head = (f"• <b>{name}:</b> 🟢 <b>진입 가능</b> ({ok_detail})" if ok
+                else f"• <b>{name}:</b> ⚪ <b>진입 불가</b> ({' · '.join(reasons)})")
+        return head + (f"\n  └ ⚠️ 보유 시: {warn}" if warn else "")
+
+    panic = (k200 is not None and k200["MA40_Disparity"] <= CANON_PANIC_INDEX_LE) or \
+            (kinv is not None and kinv["MA40_Disparity"] >= CANON_PANIC_INV_GE)
+
+    # T1 KOSPI 롱 (KODEX 200)
+    if k200 is None:
+        out.append("• <b>T1 KOSPI 롱:</b> ⚪ 데이터 없음 (판정 불가)")
+    else:
+        d, sl = k200["MA40_Disparity"], k200["MA40_Slope5"]
+        miss = []
+        if lbl(k200) != "UP":
+            miss.append("① 상승+ 없음")
+        if not sl >= CANON_T1_SLOPE_MIN:
+            miss.append(f"② 기울기 {sl:+.2f} &lt; +{CANON_T1_SLOPE_MIN:.2f}")
+        if not d <= CANON_T1_DISP_MAX:
+            miss.append(f"③ 이격 {d:.1f} &gt; {CANON_T1_DISP_MAX:.0f}")
+        warn = ("40EMA 2일 이탈 → 전량 청산" + exit_note) if two_day_below("069500") else \
+               (f"이격 {d:.1f} ≥ {CANON_T1_TAKE:.0f} → 절반 익절 (포지션당 1회)" if d >= CANON_T1_TAKE else "")
+        out.append(fmt("T1 KOSPI 롱 (KODEX 200)", not miss, miss, f"상승+ · 기울기 {sl:+.2f} · 이격 {d:.1f}", warn))
+        if not miss:
+            entries.append("T1 KOSPI 롱")
+
+    # T3 KOSPI 인버스 (KODEX 인버스)
+    if k200 is None or kinv is None:
+        out.append("• <b>T3 KOSPI 인버스:</b> ⚪ 데이터 없음 (판정 불가)")
+    else:
+        miss = []
+        if t200 is None or tinv is None:
+            miss.append("① 4종 대칭 확인 불가")
+        elif not (below(k200) and below(t200) and above(kinv) and above(tinv)):
+            miss.append("① 4종 대칭 아님")
+        if not (below(k200) and k200["MA40_Slope5"] < 0):
+            miss.append("② KODEX 200 40EMA 하회·기울기 음수 아님")
+        if not (lbl(kinv) == "UP" or lbl(k200) == "DOWN"):
+            miss.append("③ 인버스 상승+·KODEX 200 하락+ 없음")
+        if not kinv["MA40_Disparity"] <= CANON_T3_DISP_MAX:
+            miss.append(f"④ 인버스 이격 {kinv['MA40_Disparity']:.1f} &gt; {CANON_T3_DISP_MAX:.0f}")
+        if panic:
+            miss.append("⑤ 패닉 구간 (신규 진입 금지)")
+        warn = ("40EMA 2일 이탈 → 전량 청산" + exit_note) if two_day_below("114800") else \
+               (f"패닉 (KODEX 200 이격 {k200['MA40_Disparity']:.1f} / 인버스 이격 {kinv['MA40_Disparity']:.1f}) → 전량 익절"
+                if panic else "")
+        out.append(fmt("T3 KOSPI 인버스 (KODEX 인버스)", not miss, miss,
+                       f"4종 대칭 · 지수 하락 · 라벨 인정 · 이격 {kinv['MA40_Disparity']:.1f}", warn))
+        if not miss:
+            entries.append("T3 KOSPI 인버스")
+
+    # T2 KOSDAQ 롱 (KODEX 코스닥150)
+    if kq is None:
+        out.append("• <b>T2 KOSDAQ 롱:</b> ⚪ 데이터 없음 (판정 불가)")
+    else:
+        d, sl = kq["MA40_Disparity"], kq["MA40_Slope5"]
+        miss = []
+        if lbl(kq) != "UP":
+            miss.append("① 상승+ 없음")
+        if not sl > 0:
+            miss.append(f"② 기울기 {sl:+.2f} ≤ 0")
+        if not d <= CANON_T2_DISP_MAX:
+            miss.append(f"③ 이격 {d:.1f} &gt; {CANON_T2_DISP_MAX:.0f}")
+        warn = ("40EMA 2일 이탈 → 전량 청산" + exit_note) if two_day_below("229200") else \
+               (f"이격 {d:.1f} ≥ {CANON_T2_OVERHEAT:.0f} → 전량 익절" if d >= CANON_T2_OVERHEAT else "")
+        out.append(fmt("T2 KOSDAQ 롱 (KODEX 코스닥150)", not miss, miss, f"상승+ · 기울기 {sl:+.2f} · 이격 {d:.1f}", warn))
+        if not miss:
+            entries.append("T2 KOSDAQ 롱")
+
+    label_note = "(장중예상 라벨 인정)" if (intraday and accept_expected) else ("(장중예상 라벨 불인정, 13시 이전)" if intraday else "")
+    if entries:
+        concl = (f"🎯 <b>[종합 포지션 결론]</b> <b>신규 진입 신호: {' → '.join(entries)}</b> "
+                 "(매수 순서 T1→T3→T2, 최대 2종목·KODEX 200/인버스 동시 보유 금지·현금 20%는 계좌에서 확인)")
+    elif panic:
+        concl = "🛑 <b>[종합 포지션 결론]</b> <b>패닉 구간: 인버스 보유 시 전량 익절, 신규 진입 금지</b>"
+    else:
+        concl = "⚖️ <b>[종합 포지션 결론]</b> <b>신규 진입 신호 없음: 관망</b> (보유분은 청산 규칙대로 관리)"
+    out.append("\n" + concl)
+    out.append(f"<i>정본 규칙 기준 {label_note} · 타임스톱(T1 60일·T2/T3 20일)은 보유일 기준이라 여기서 판정하지 않음</i>")
+    return out
+
+
+
 # ==============================================================================
 # 4. 장중 실시간 브리핑 모드 (run_intraday_mode)
 # ==============================================================================
 def build_intraday_report(trigger_label: str = "수동 조회", include_ai: bool = False) -> str:
-    """현재 주가 분석 및 자동매매 3-트랙 대응 지침 메시지 작성 (include_ai=True 시 Gemini AI 조언 결합)"""
+    """현재 주가 분석 및 자동매매 3-트랙 대응 지침 메시지 작성 (include_ai=True 시 AI 조언 결합, AI_PROVIDER)"""
     now_dt = datetime.datetime.now()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     vol_mult = get_intraday_volume_multiplier(now_dt)
@@ -830,68 +1077,13 @@ def build_intraday_report(trigger_label: str = "수동 조회", include_ai: bool
                 f"  └ 이격 <b>{r0['MA40_Disparity']:.1f}%</b> | 기울기 {r0['MA40_Slope5']:+.2f}% | 거래량 {vol_pct:.0f}%{sig_badge}"
             )
 
-    lines.append("\n🧭 <b>[3. 자동매매 3-트랙 실시간 대응 지침]</b>")
-
-    # 4종 동조 검증 (KOSPI 정방향 2종 & 인버스 2종 40EMA 동시 교차 상태)
-    r_k200_tiger = dfs["102110"].iloc[-1]
-    r_kinv_tiger = dfs["123310"].iloc[-1]
-    kospi_long_down = (r_k200["종가"] < r_k200["MA40"]) and (r_k200_tiger["종가"] < r_k200_tiger["MA40"])
-    kospi_inv_up = (r_kinv["종가"] > r_kinv["MA40"]) and (r_kinv_tiger["종가"] > r_kinv_tiger["MA40"])
-    is_kospi_cross_down = kospi_long_down and kospi_inv_up
-
-    # Track 1: KOSPI 정방향 (069500 / 102110)
-    k_two_day_below = (dfs["069500"].iloc[-2]["종가"] < dfs["069500"].iloc[-2]["MA40"]) and (r_k200["종가"] < r_k200["MA40"])
-    if k_two_day_below or r_k200["종가"] < r_k200["MA40"]:
-        lines.append(f"• <b>KOSPI 정방향:</b> ⚪ <b>100% 현금 관망</b> (40EMA {int(r_k200['MA40']):,}원 하회, 매수 금지)")
-    elif r_k200["MA40_Disparity"] > 115.0:
-        lines.append(f"• <b>KOSPI 정방향:</b> ⚠️ <b>홀딩 및 분할익절</b> (이격 <b>{r_k200['MA40_Disparity']:.1f}%</b> 과열, 추격 매수 금지)")
-    elif r_k200["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_k200["MA40_Disparity"] <= 115.0:
-        lines.append(f"• <b>KOSPI 정방향:</b> 🟢 <b>적극 매수 승인</b> (기울기 {r_k200['MA40_Slope5']:+.2f}% / 이격 {r_k200['MA40_Disparity']:.1f}%)")
-    else:
-        lines.append(f"• <b>KOSPI 정방향:</b> 🟡 <b>추세 유지 / 홀딩</b> (40EMA {int(r_k200['MA40']):,}원 지지 중)")
-
-    # Track 2: KOSDAQ 정방향 (229200 / 232080)
-    q_two_day_below = (dfs["229200"].iloc[-2]["종가"] < dfs["229200"].iloc[-2]["MA40"]) and (r_kq150["종가"] < r_kq150["MA40"])
-    if q_two_day_below or r_kq150["종가"] < r_kq150["MA40"]:
-        lines.append(f"• <b>KOSDAQ 정방향:</b> ⚪ <b>100% 현금 관망 / 손절</b> (40EMA {int(r_kq150['MA40']):,}원 하회, 진입 절대 금지)")
-    elif r_kq150["MA40_Disparity"] > 108.0:
-        lines.append(f"• <b>KOSDAQ 정방향:</b> ⚠️ <b>전량 익절 / 신규 금지</b> (고위험 과열 이격 <b>{r_kq150['MA40_Disparity']:.1f}%</b>, 추격 승률 12.5% 이하)")
-    elif r_kq150["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_kq150["MA40_Disparity"] <= 104.0:
-        lines.append(f"• <b>KOSDAQ 정방향:</b> 🟢 <b>단기 매수 승인</b> (초입형 이격 {r_kq150['MA40_Disparity']:.1f}% / 20일 스윙 목표)")
-    else:
-        lines.append(f"• <b>KOSDAQ 정방향:</b> 🟡 <b>신규 보류 / 관망</b> (이격 {r_kq150['MA40_Disparity']:.1f}% 초입 기준 초과)")
-
-    # Track 3: KOSPI 인버스 (114800 / 123310)
-    if r_k200["MA40_Disparity"] <= 88.5 or r_kinv["MA40_Disparity"] >= 111.0:
-        lines.append(
-            f"• <b>KOSPI 인버스:</b> 🛑 <b>패닉 바닥 도달 (인버스 전량 익절 및 추격 금지)</b> "
-            f"(지수 이격 <b>{r_k200['MA40_Disparity']:.1f}%</b> / 인버스 이격 <b>{r_kinv['MA40_Disparity']:.1f}%</b>)"
-        )
-    elif is_kospi_cross_down and r_kinv["MA40_Disparity"] <= 105.0:
-        lines.append(
-            f"• <b>KOSPI 인버스:</b> 🎯 <b>헤지 매수 승인 (인버스 폭락 초입)</b> "
-            f"(KOSPI 4대 교차 하락 동조 & 인버스 이격 <b>{r_kinv['MA40_Disparity']:.1f}%</b>)"
-        )
-    else:
-        concur_msg = "4대교차 미동조" if not is_kospi_cross_down else f"이격 {r_kinv['MA40_Disparity']:.1f}% 과열"
-        lines.append(f"• <b>KOSPI 인버스:</b> ⚪ <b>진입 금지 / 단독 휩소 주의</b> ({concur_msg})")
-
-    # 종합 포지션 결론
-    is_all_long_down = (r_k200["종가"] < r_k200["MA40"]) and (r_kq150["종가"] < r_kq150["MA40"])
-    is_inv_overheat_or_panic = (r_k200["MA40_Disparity"] <= 88.5) or (r_kinv["MA40_Disparity"] >= 105.0)
-    if is_all_long_down and (not is_kospi_cross_down or is_inv_overheat_or_panic):
-        lines.append("\n🛡️ <b>[종합 포지션 결론]</b> <b>100% 현금 관망 유지</b> (정방향 하락세 + 인버스 과열/미동조 리스크 회피)")
-    elif r_k200["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_k200["MA40_Disparity"] <= 115.0 and not is_kospi_cross_down:
-        lines.append("\n🚀 <b>[종합 포지션 결론]</b> <b>KOSPI 정방향 적극 공략</b> (40EMA 상향확정 & 3트랙 매수 승인)")
-    elif is_kospi_cross_down and r_kinv["MA40_Disparity"] <= 105.0:
-        lines.append("\n📉 <b>[종합 포지션 결론]</b> <b>KOSPI 인버스 헤지 가동</b> (4대 교차 하락 확인 & 단기 20일 헤지)")
-    else:
-        lines.append("\n⚖️ <b>[종합 포지션 결론]</b> <b>보수적 관망 / 기존 보유분 관리</b> (원칙 외 무리한 추격 매수 금지)")
-
+    lines.append("\n🧭 <b>[3. 자동매매 3-트랙 실시간 판정 (정본)]</b>")
+    accept_expected = (not is_market_open) or now_dt.hour >= 13   # B2 C안: 장중예상 라벨은 13시 이후만 인정
+    lines.extend(canon_track_lines(dfs, accept_expected=accept_expected, intraday=is_market_open))
 
     base_report = "\n".join(lines)
     if include_ai:
-        advice = generate_gemini_advice(base_report)
+        advice = generate_ai_advice(base_report + "\n\n" + build_ai_facts(dfs, now_dt, is_market_open))
         full_report = f"{base_report}\n\n━━━━━━━━━━━━━━━━━━━━━\n{advice}"
         if len(full_report) > 3900:
             full_report = full_report[:3850] + "\n\n...(메시지 길이 제한으로 축약됨)"
@@ -903,7 +1095,7 @@ def build_intraday_report(trigger_label: str = "수동 조회", include_ai: bool
 def run_intraday_mode(include_ai: bool = False) -> None:
     """장중 모드 진입점: 1회 분석 리포트 생성, 콘솔 출력 및 텔레그램 발송 (include_ai 옵션 지원)"""
     print("=" * 65)
-    mode_title = "⚡ [장중 실시간 브리핑 모드 실행 (Gemini AI 분석 포함)]" if include_ai else "⚡ [장중 실시간 브리핑 모드 실행]"
+    mode_title = f"⚡ [장중 실시간 브리핑 모드 실행 ({AI_LABEL} AI 분석 포함)]" if include_ai else "⚡ [장중 실시간 브리핑 모드 실행]"
     print(mode_title)
     print("=" * 65)
     trigger_title = "장중 실시간 AI 브리핑" if include_ai else "장중 실시간 브리핑"
@@ -1253,62 +1445,10 @@ def build_compact_telegram_briefing(latest_date: pd.Timestamp, daily_market_eval
             m_data = today_eval["markets"][mkt]
             lines.append(f"• <b>{mkt}</b>: {html.escape(m_data['status'])}")
 
-    # 3-트랙 실전 대응 지침 (40EMA 기울기/이격도/4종 동조 반영)
+    # 3-트랙 정본 판정 (마감 확정 일봉)
     if analyzed_dfs and "069500" in analyzed_dfs and "114800" in analyzed_dfs:
-        r_k200 = analyzed_dfs["069500"].iloc[-1]
-        r_k200_tiger = analyzed_dfs["102110"].iloc[-1] if "102110" in analyzed_dfs else r_k200
-        r_kinv = analyzed_dfs["114800"].iloc[-1]
-        r_kinv_tiger = analyzed_dfs["123310"].iloc[-1] if "123310" in analyzed_dfs else r_kinv
-        r_kq150 = analyzed_dfs["229200"].iloc[-1] if "229200" in analyzed_dfs else None
-
-        k_two_day = (len(analyzed_dfs["069500"]) >= 2 and analyzed_dfs["069500"].iloc[-2]["종가"] < analyzed_dfs["069500"].iloc[-2]["MA40"]) and (r_k200["종가"] < r_k200["MA40"])
-        k_long_down = (r_k200["종가"] < r_k200["MA40"]) and (r_k200_tiger["종가"] < r_k200_tiger["MA40"])
-        k_inv_up = (r_kinv["종가"] > r_kinv["MA40"]) and (r_kinv_tiger["종가"] > r_kinv_tiger["MA40"])
-        is_cross_down = k_long_down and k_inv_up
-
-        lines.append("\n🧭 <b>[3. 자동매매 3-트랙 실전 대응 지침]</b>")
-        # Track 1
-        if k_two_day or r_k200["종가"] < r_k200["MA40"]:
-            lines.append(f"• <b>KOSPI 정방향:</b> ⚪ <b>100% 현금 관망</b> (40EMA {int(r_k200['MA40']):,}원 하회, 매수 금지)")
-        elif r_k200["MA40_Disparity"] > 115.0:
-            lines.append(f"• <b>KOSPI 정방향:</b> ⚠️ <b>홀딩 및 분할익절</b> (이격 {r_k200['MA40_Disparity']:.1f}% 과열, 추격 금지)")
-        elif r_k200["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_k200["MA40_Disparity"] <= 115.0:
-            lines.append(f"• <b>KOSPI 정방향:</b> 🟢 <b>적극 매수 승인</b> (기울기 {r_k200['MA40_Slope5']:+.2f}% / 이격 {r_k200['MA40_Disparity']:.1f}%)")
-        else:
-            lines.append(f"• <b>KOSPI 정방향:</b> 🟡 <b>추세 유지 / 홀딩</b> (40EMA 지지 중)")
-
-        # Track 2
-        if r_kq150 is not None:
-            q_two_day = (len(analyzed_dfs["229200"]) >= 2 and analyzed_dfs["229200"].iloc[-2]["종가"] < analyzed_dfs["229200"].iloc[-2]["MA40"]) and (r_kq150["종가"] < r_kq150["MA40"])
-            if q_two_day or r_kq150["종가"] < r_kq150["MA40"]:
-                lines.append(f"• <b>KOSDAQ 정방향:</b> ⚪ <b>100% 현금 관망 / 손절</b> (40EMA {int(r_kq150['MA40']):,}원 하회)")
-            elif r_kq150["MA40_Disparity"] > 108.0:
-                lines.append(f"• <b>KOSDAQ 정방향:</b> ⚠️ <b>전량 익절 / 신규 금지</b> (고위험 과열 이격 {r_kq150['MA40_Disparity']:.1f}%)")
-            elif r_kq150["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_kq150["MA40_Disparity"] <= 104.0:
-                lines.append(f"• <b>KOSDAQ 정방향:</b> 🟢 <b>단기 매수 승인</b> (초입형 이격 {r_kq150['MA40_Disparity']:.1f}% / 20일 스윙)")
-            else:
-                lines.append(f"• <b>KOSDAQ 정방향:</b> 🟡 <b>신규 보류 / 관망</b> (이격 {r_kq150['MA40_Disparity']:.1f}%)")
-
-        # Track 3
-        if r_k200["MA40_Disparity"] <= 88.5 or r_kinv["MA40_Disparity"] >= 111.0:
-            lines.append(f"• <b>KOSPI 인버스:</b> 🛑 <b>패닉 바닥 도달 (인버스 전량 익절 & 추격 매수 금지)</b>")
-        elif is_cross_down and r_kinv["MA40_Disparity"] <= 105.0:
-            lines.append(f"• <b>KOSPI 인버스:</b> 🎯 <b>헤지 매수 승인 (폭락 초입)</b> (4대교차 하락 & 이격 {r_kinv['MA40_Disparity']:.1f}%)")
-        else:
-            concur_msg = "4대교차 미동조" if not is_cross_down else f"이격 {r_kinv['MA40_Disparity']:.1f}% 과열"
-            lines.append(f"• <b>KOSPI 인버스:</b> ⚪ <b>진입 금지 / 단독 휩소 주의</b> ({concur_msg})")
-
-        # 종합 포지션 결론
-        is_all_long_down = (r_k200["종가"] < r_k200["MA40"]) and (r_kq150 is None or r_kq150["종가"] < r_kq150["MA40"])
-        is_inv_overheat_or_panic = (r_k200["MA40_Disparity"] <= 88.5) or (r_kinv["MA40_Disparity"] >= 105.0)
-        if is_all_long_down and (not is_cross_down or is_inv_overheat_or_panic):
-            lines.append("🛡️ <b>[종합 결론]</b> <b>100% 현금 관망 유지</b> (정방향 하락세 + 인버스 과열/미동조 리스크 회피)")
-        elif r_k200["MA40_Slope5"] >= EMA40_SLOPE_THRESHOLD and r_k200["MA40_Disparity"] <= 115.0 and not is_cross_down:
-            lines.append("🚀 <b>[종합 결론]</b> <b>KOSPI 정방향 적극 공략</b> (40EMA 상향확정 & 3트랙 매수 승인)")
-        elif is_cross_down and r_kinv["MA40_Disparity"] <= 105.0:
-            lines.append("📉 <b>[종합 결론]</b> <b>KOSPI 인버스 헤지 가동</b> (4대 교차 하락 확인 & 단기 20일 헤지)")
-        else:
-            lines.append("⚖️ <b>[종합 결론]</b> <b>보수적 관망 / 기존 보유분 관리</b> (원칙 외 무리한 추격 매수 금지)")
+        lines.append("\n🧭 <b>[3. 자동매매 3-트랙 판정 (정본)]</b>")
+        lines.extend(canon_track_lines(analyzed_dfs, accept_expected=True, intraday=False))
 
     lines.append("\n📜 <b>[4. 최근 주요 변곡점 이력]</b>")
     if turnaround_signals:
@@ -1840,7 +1980,7 @@ def run_daemon_mode() -> None:
 
                         if cmd in ("/ai분석", "ai분석", "/ai", "ai"):
                             send_telegram_message(
-                                "🤖 <i>8대 ETF 실시간 지표를 수집하여 Gemini AI 장세 대응 조언을 생성 중입니다...</i>",
+                                f"🤖 <i>8대 ETF 실시간 지표를 수집하여 {AI_LABEL} AI 장세 대응 조언을 생성 중입니다...</i>",
                                 chat_id
                             )
                             if not is_market_open_today(mode="intraday"):
@@ -1874,7 +2014,7 @@ def run_daemon_mode() -> None:
                                 f"• <b>금일 발송 완료:</b> {sent_list}\n\n"
                                 "💡 <b>[사용 가능한 명령어]</b>\n"
                                 "• <code>/분석</code> : 8대 ETF 실시간 시세·40EMA·3트랙 지침 즉시 조회\n"
-                                "• <code>/ai분석</code> : Gemini AI 10년 통계 기반 실전 대응 조언 포함 조회\n"
+                                f"• <code>/ai분석</code> : {AI_LABEL} AI 10년 통계 기반 실전 대응 조언 포함 조회\n"
                                 "• <code>/포지션</code> : 보유 슬롯 실시간 평가 손익 조회\n"
                                 "• <code>/상태</code> : 봇 정상 동작 여부 확인"
                             )
@@ -1898,7 +2038,7 @@ if __name__ == "__main__":
     parser.add_argument("--intraday", action="store_true", help="장중 실시간 브리핑 1회 발송 후 종료")
     parser.add_argument("--closing", action="store_true", help="장마감 10년 종합 분석 실행 (엑셀/노션/텔레그램/Git 백업)")
     parser.add_argument("--daemon", action="store_true", help="장중 정기 브리핑 및 텔레그램 명령어 응답 백그라운드 데몬 가동")
-    parser.add_argument("--ai", action="store_true", help="Gemini AI 10년 통계 기반 실전 대응 조언 포함")
+    parser.add_argument("--ai", action="store_true", help="AI(.env AI_PROVIDER: gemini|claude) 10년 통계 기반 실전 대응 조언 포함")
     parser.add_argument("--force", action="store_true", help="휴장일 검사를 건너뛰고 강제 실행")
 
     args = parser.parse_args()
