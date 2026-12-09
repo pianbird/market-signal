@@ -262,7 +262,7 @@ def get_intraday_volume_multiplier(now_dt: Optional[datetime.datetime] = None) -
 
 
 def send_telegram_message(text: str, chat_id: str = MY_CHAT_ID) -> bool:
-    """알림 발송 (.env에 NTFY_TOPIC이 있으면 ntfy, 없으면 텔레그램). 이름은 호출부 호환을 위해 유지."""
+    """알림 발송 (ntfy 전용, 텔레그램으로 보내지 않음). 이름은 호출부 호환을 위해 유지."""
     return send_notification(text, MY_BOT_TOKEN, chat_id)
 
 
@@ -1943,39 +1943,22 @@ def build_position_status_report() -> str:
     return "\n".join(lines)
 
 
-def get_initial_update_offset() -> Optional[int]:
-    """봇 시작 시 이전 밀린 메시지를 건너뛰고 최신 offset부터 수신"""
-    if not MY_BOT_TOKEN:
-        return None
-    url = f"https://api.telegram.org/bot{MY_BOT_TOKEN}/getUpdates"
-    try:
-        res = requests.get(url, params={"offset": -1, "timeout": 3}, timeout=5)
-        if res.status_code == 200:
-            results = res.json().get("result", [])
-            if results:
-                return results[-1]["update_id"] + 1
-    except Exception:
-        pass
-    return None
-
-
 def run_daemon_mode() -> None:
-    """장중 백그라운드 상주 데몬: 평일 정기 브리핑(10/13/15시) + 텔레그램 Long Polling 실시간 인터랙션"""
+    """장중 백그라운드 상주 데몬: 평일 정기 브리핑(10/13/15시)을 ntfy로 보낸다.
+    2026-12-09: 텔레그램 발송·명령 수신(getUpdates) 제거 (ntfy 전용, /분석 등 대화형 명령 없음)."""
     print("=" * 65)
     print("🤖 [장중 통합 봇 데몬 가동 시작]")
     print(f"   • 평일 자동 브리핑 시각: {', '.join(SCHEDULE_TIMES)}")
     print(f"   • AI 조언 포함 시각: {', '.join(AI_BRIEFING_TIMES) or '없음'}")
-    print("   • 실시간 대화형 명령어: /분석, /ai분석, /포지션, /상태")
+    print("   • 알림: ntfy 전용 (텔레그램 발송·명령 수신 없음)")
     print("=" * 65)
 
-    offset = get_initial_update_offset()
     sent_history: Dict[str, List[str]] = {}
 
     send_telegram_message(
         "🟢 <b>[통합 마켓시그널 봇 데몬 가동]</b>\n"
         f"• <b>정기 자동 브리핑:</b> 평일 {', '.join(SCHEDULE_TIMES)}\n"
-        f"• <b>AI 조언 포함:</b> {', '.join(AI_BRIEFING_TIMES) or '없음'}\n"
-        "• <b>명령어 안내:</b> <code>/분석</code>, <code>/ai분석</code>, <code>/포지션</code>, <code>/상태</code>"
+        f"• <b>AI 조언 포함:</b> {', '.join(AI_BRIEFING_TIMES) or '없음'}"
     )
 
     while True:
@@ -2000,77 +1983,13 @@ def run_daemon_mode() -> None:
                         send_telegram_message(report_txt)
                         sent_today.append(hhmm_str)
 
-            # 2. 텔레그램 실시간 인터랙션 Long Polling
-            if MY_BOT_TOKEN and MY_CHAT_ID:
-                url = f"https://api.telegram.org/bot{MY_BOT_TOKEN}/getUpdates"
-                params: Dict[str, Any] = {"timeout": 15}
-                if offset is not None:
-                    params["offset"] = offset
-
-                res = requests.get(url, params=params, timeout=20)
-                if res.status_code == 200:
-                    updates = res.json().get("result", [])
-                    for upd in updates:
-                        offset = upd["update_id"] + 1
-                        msg = upd.get("message") or upd.get("edited_message") or {}
-                        chat_id = str(msg.get("chat", {}).get("id", ""))
-                        text = (msg.get("text") or "").strip()
-
-                        if chat_id != str(MY_CHAT_ID) or not text:
-                            continue
-
-                        cmd = text.split()[0].lower()
-                        print(f"📩 [명령어 수신] {now_dt.strftime('%H:%M:%S')} -> {text}")
-
-                        if cmd in ("/ai분석", "ai분석", "/ai", "ai"):
-                            send_telegram_message(
-                                f"🤖 <i>8대 ETF 실시간 지표를 수집하여 {AI_LABEL} AI 장세 대응 조언을 생성 중입니다...</i>",
-                                chat_id
-                            )
-                            if not is_market_open_today(mode="intraday"):
-                                notice = f"ℹ️ <b>[휴장일 안내]</b> 오늘({today_str})은 주식시장 휴장일입니다.\n(최근 거래일 종가 기준으로 AI 분석을 제공합니다.)\n\n"
-                                reply = notice + build_intraday_report(trigger_label="실시간 /ai분석 요청 (휴장일)", include_ai=True)
-                            else:
-                                reply = build_intraday_report(trigger_label="실시간 /ai분석 요청", include_ai=True)
-                            send_telegram_message(reply, chat_id)
-                        elif cmd in ("/분석", "분석", "/report", "/시황"):
-                            if not is_market_open_today(mode="intraday"):
-                                notice = f"ℹ️ <b>[휴장일 안내]</b> 오늘({today_str})은 주식시장 휴장일입니다.\n(최근 거래일 종가 기준으로 분석을 제공합니다.)\n\n"
-                                reply = notice + build_intraday_report(trigger_label="실시간 /분석 요청 (휴장일)")
-                            else:
-                                reply = build_intraday_report(trigger_label="실시간 /분석 요청")
-                            send_telegram_message(reply, chat_id)
-                        elif cmd in ("/포지션", "포지션", "/잔고", "/status"):
-                            reply = build_position_status_report()
-                            if not is_market_open_today(mode="intraday"):
-                                reply = f"ℹ️ <i>[휴장일 안내] 오늘({today_str})은 주식시장 휴장일입니다. (최근 영업일 종가 기준)</i>\n\n" + reply
-                            send_telegram_message(reply, chat_id)
-                        elif cmd in ("/상태", "/도움말", "/help", "/start"):
-                            is_open = is_market_open_today(mode="intraday")
-                            market_desc = "🟢 개장일 (정상 운영 중)" if is_open else "🔴 휴장일 (브리핑 스킵 / 명령어 유연 응대)"
-                            holiday_notice = "" if is_open else f"\n⚠️ <b>안내:</b> 오늘({today_str})은 주식시장 휴장일입니다."
-                            sent_list = ", ".join(sent_history.get(today_str, [])) or "없음"
-                            help_txt = (
-                                "🤖 <b>[통합 마켓시그널 봇 상태 안내]</b>\n"
-                                f"• <b>현재 서버 시각:</b> {now_dt.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                                f"• <b>금일 증시 상태:</b> {market_desc}{holiday_notice}\n"
-                                f"• <b>평일 자동 브리핑:</b> {', '.join(SCHEDULE_TIMES)}\n"
-                                f"• <b>금일 발송 완료:</b> {sent_list}\n\n"
-                                "💡 <b>[사용 가능한 명령어]</b>\n"
-                                "• <code>/분석</code> : 8대 ETF 실시간 시세·40EMA·3트랙 지침 즉시 조회\n"
-                                f"• <code>/ai분석</code> : {AI_LABEL} AI 10년 통계 기반 실전 대응 조언 포함 조회\n"
-                                "• <code>/포지션</code> : 보유 슬롯 실시간 평가 손익 조회\n"
-                                "• <code>/상태</code> : 봇 정상 동작 여부 확인"
-                            )
-                            send_telegram_message(help_txt, chat_id)
-            else:
-                time.sleep(10)
+            time.sleep(10)
 
         except KeyboardInterrupt:
             print("\n🛑 사용자 요청으로 데몬을 종료합니다.")
             break
         except Exception as e:
-            print(f"⚠️ 폴링 루프 일시 오류 (5초 후 재시도): {e}")
+            print(f"⚠️ 데몬 루프 일시 오류 (5초 후 재시도): {e}")
             time.sleep(5)
 
 

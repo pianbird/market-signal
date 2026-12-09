@@ -1,11 +1,11 @@
-"""알림 발송 공용 모듈 (2026-12-09: 텔레그램 -> ntfy 푸시).
+"""알림 발송 공용 모듈 (2026-12-09: ntfy 전용, 텔레그램 발송 없음).
 
-.env에 NTFY_TOPIC이 있으면 ntfy로 보내고, 없으면 기존처럼 텔레그램 sendMessage로 보낸다.
+.env의 NTFY_TOPIC으로 ntfy 푸시만 보낸다. 설정이 없거나 잘못되면 보내지 않고 콘솔 출력만 한다 (텔레그램으로 대신 보내지 않음).
 - NTFY_TOPIC  (필수, 16~64자 영문·숫자·-·_ : 공개 서버에서는 토픽 이름이 곧 비밀번호)
 - NTFY_SERVER (선택, 기본 https://ntfy.sh)
 - NTFY_TOKEN  (선택, Bearer 토큰)
 텔레그램용 HTML(<b>, <a href> 등)은 ntfy에서 일반 텍스트로 바꾼다. ntfy 메시지 본문 한도(4096바이트)를 넘으면 줄 단위로 나눠 보낸다.
-토픽·토큰은 화면 출력에 남기지 않는다. 명령 수신(getUpdates)은 이 모듈과 무관하다 (텔레그램 그대로).
+토픽·토큰은 화면 출력에 남기지 않는다.
 """
 from __future__ import annotations
 
@@ -66,11 +66,11 @@ def _ntfy_config() -> Optional[dict]:
     if not topic:
         return None
     if not _TOPIC_RE.fullmatch(topic):
-        print("⚠️ NTFY_TOPIC 규칙 밖 (16~64자, 영문·숫자·-·_만) -> 텔레그램 설정으로 대신 시도")
+        print("⚠️ NTFY_TOPIC 규칙 밖 (16~64자, 영문·숫자·-·_만) -> 발송하지 않음")
         return None
     server = (os.environ.get("NTFY_SERVER", "").strip() or DEFAULT_NTFY_SERVER).rstrip("/")
     if not server.startswith("https://"):
-        print("⚠️ NTFY_SERVER는 https://만 허용 -> 텔레그램 설정으로 대신 시도")
+        print("⚠️ NTFY_SERVER는 https://만 허용 -> 발송하지 않음")
         return None
     return {"url": f"{server}/{topic}", "topic": topic, "token": os.environ.get("NTFY_TOKEN", "").strip()}
 
@@ -103,26 +103,10 @@ def send_ntfy(text: str, cfg: dict, title: str = "market-signal", timeout: float
     return ok
 
 
-def send_telegram_raw(text: str, bot_token: str, chat_id: str, timeout: float = 10) -> bool:
-    if not bot_token or not chat_id:
-        print("ℹ️ 알림 설정(NTFY_TOPIC 또는 텔레그램 토큰·Chat ID)이 없어 콘솔 출력만 수행합니다.")
-        return False
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
-    try:
-        res = requests.post(url, data=payload, timeout=timeout)
-        if res.status_code == 200:
-            return True
-        print(f"⚠️ 텔레그램 발송 실패 ({res.status_code}): {res.text[:200]}")
-        return False
-    except Exception as e:  # noqa: BLE001
-        print(f"⚠️ 텔레그램 통신 오류: {type(e).__name__}")
-        return False
-
-
 def send_notification(text: str, bot_token: str = "", chat_id: str = "") -> bool:
-    """NTFY_TOPIC이 있으면 ntfy, 없으면 텔레그램. 성공하면 True."""
+    """ntfy로만 보낸다. 성공하면 True. bot_token·chat_id는 호출부 호환용 (쓰지 않음)."""
     cfg = _ntfy_config()
-    if cfg is not None:
-        return send_ntfy(text, cfg)
-    return send_telegram_raw(text, bot_token, chat_id)
+    if cfg is None:
+        print("ℹ️ NTFY_TOPIC 설정이 없어 알림을 보내지 않고 콘솔 출력만 합니다.")
+        return False
+    return send_ntfy(text, cfg)
