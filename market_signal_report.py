@@ -31,6 +31,50 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+
+# 콘솔·journal 출력의 비밀 값 가림 (예외 메시지의 텔레그램 URL에 봇 토큰이 그대로 들어가는 문제)
+import re as _re
+
+_SECRET_PATTERNS = [
+    (_re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}"), "bot***"),     # 텔레그램 URL 경로
+    (_re.compile(r"\b\d{5,}:[A-Za-z0-9_-]{30,}\b"), "***"),        # 텔레그램 토큰 단독
+    (_re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"), "sk-ant-***"),      # Anthropic 키
+    (_re.compile(r"AIza[A-Za-z0-9_-]{20,}"), "AIza***"),            # Google(Gemini) 키
+]
+_SECRET_ENV_HINTS = ("TOKEN", "KEY", "SECRET", "PASSWORD")
+
+
+def redact_secrets(text: str) -> str:
+    """알려진 키 형태와 .env의 비밀 값(이름에 TOKEN·KEY·SECRET·PASSWORD)을 *** 로 바꾼다."""
+    if not text:
+        return text
+    for pat, rep in _SECRET_PATTERNS:
+        text = pat.sub(rep, text)
+    for name, val in os.environ.items():
+        if val and len(val) >= 8 and any(h in name.upper() for h in _SECRET_ENV_HINTS) and val in text:
+            text = text.replace(val, "***")
+    return text
+
+
+class _RedactingStream:
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, s):
+        try:
+            s = redact_secrets(s)
+        except Exception:
+            pass
+        return self._stream.write(s)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+if not isinstance(sys.stdout, _RedactingStream):
+    sys.stdout = _RedactingStream(sys.stdout)
+    sys.stderr = _RedactingStream(sys.stderr)
+
 try:
     from dotenv import load_dotenv
     load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
