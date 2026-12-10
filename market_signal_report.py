@@ -368,6 +368,10 @@ def auto_git_backup(excel_path: str, latest_date_str: str) -> bool:
     """분석 완료 후 생성된 엑셀 보고서 및 변경 코드를 GitHub 저장소로 자동 커밋·푸시"""
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return True
+    # .env GIT_AUTO_BACKUP=0 (또는 false/no/off)이면 커밋·푸시를 하지 않는다 (예: OCI 서버). 기본은 켜짐.
+    if os.environ.get("GIT_AUTO_BACKUP", "1").strip().lower() in ("0", "false", "no", "off"):
+        print("  └ ℹ️ GIT_AUTO_BACKUP 꺼짐: GitHub 자동 백업을 건너뜁니다.")
+        return True
     try:
         repo_dir = BASE_DIR
         excel_name = os.path.basename(excel_path)
