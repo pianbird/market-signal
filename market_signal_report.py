@@ -8,7 +8,7 @@ import datetime
 import subprocess
 import requests
 
-from notifier import send_notification
+from notifier import send_notification, html_to_text
 import xml.etree.ElementTree as ET
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple
@@ -261,9 +261,10 @@ def get_intraday_volume_multiplier(now_dt: Optional[datetime.datetime] = None) -
     return min(multiplier, 5.0)
 
 
-def send_telegram_message(text: str, chat_id: str = MY_CHAT_ID) -> bool:
-    """알림 발송 (ntfy 전용, 텔레그램으로 보내지 않음). 이름은 호출부 호환을 위해 유지."""
-    return send_notification(text, MY_BOT_TOKEN, chat_id)
+def send_telegram_message(text: str, chat_id: str = MY_CHAT_ID, click_url: Optional[str] = None) -> bool:
+    """알림 발송 (ntfy 전용, 텔레그램으로 보내지 않음). 이름은 호출부 호환을 위해 유지.
+    click_url이 있으면 ntfy 알림을 눌렀을 때 그 링크(노션 페이지)가 열린다."""
+    return send_notification(text, MY_BOT_TOKEN, chat_id, click_url=click_url)
 
 
 def upload_excel_to_gdrive(file_path: str, custom_filename: Optional[str] = None) -> Optional[str]:
@@ -471,6 +472,66 @@ def append_notion_blocks(page_id: str, blocks: List[Dict[str, Any]]) -> None:
             time.sleep(0.35)
         except Exception as e:
             print(f"  └ ⚠️ 노션 블록 추가 중 예외: {e}")
+
+
+def notion_enabled() -> bool:
+    return bool(NOTION_API_KEY) and not NOTION_API_KEY.startswith("your_") and bool(NOTION_DATABASE_ID)
+
+
+def _notion_page_id_from_url(page_url: str) -> Optional[str]:
+    """노션 페이지 URL 끝의 32자리 ID를 꺼낸다."""
+    m = _re.search(r"([0-9a-f]{32})(?:[?#].*)?$", page_url or "")
+    return m.group(1) if m else None
+
+
+def notification_text_blocks(text: str, heading: Optional[str] = None) -> List[Dict[str, Any]]:
+    """ntfy로 보낸 메시지(텔레그램식 HTML 포함)를 일반 텍스트 노션 블록으로 바꾼다."""
+    plain = html_to_text(text).strip()
+    blocks: List[Dict[str, Any]] = []
+    if heading:
+        blocks.append({"object": "block", "type": "heading_2",
+                       "heading_2": {"rich_text": [{"type": "text", "text": {"content": heading}}]}})
+    lines = plain.split("\n")
+    blocks.extend(split_lines_to_notion_paragraphs(lines[0] if lines else "", lines[1:]))
+    return blocks
+
+
+def save_notification_to_notion(text: str, title: str, category: str = "ntfy 알림") -> Optional[str]:
+    """ntfy 메시지 원문을 노션 데이터베이스에 새 페이지로 저장하고 페이지 URL을 돌려준다 (실패하면 None)."""
+    if not notion_enabled():
+        print("ℹ️ 노션 API 키 또는 데이터베이스 ID가 없어 알림 저장을 건너뜁니다.")
+        return None
+    title_col_name, existing_props = ensure_notion_database_schema()
+    now_dt = datetime.datetime.now()
+    properties: Dict[str, Any] = {title_col_name: {"title": [{"text": {"content": title[:200]}}]}}
+    if "날짜" in existing_props:
+        properties["날짜"] = {"date": {"start": now_dt.strftime("%Y-%m-%d")}}
+    if "시장구분" in existing_props:
+        properties["시장구분"] = {"select": {"name": category}}
+    if "등록시간" in existing_props:
+        properties["등록시간"] = {"rich_text": [{"text": {"content": now_dt.strftime("%Y-%m-%d %H:%M:%S")}}]}
+    blocks = notification_text_blocks(text)
+    payload = {"parent": {"database_id": NOTION_DATABASE_ID.strip()}, "properties": properties, "children": blocks[:80]}
+    try:
+        res = requests.post("https://api.notion.com/v1/pages", json=payload, headers=NOTION_HEADERS, timeout=15)
+        if res.status_code in [200, 201]:
+            page_id, page_url = res.json().get("id"), res.json().get("url")
+            if len(blocks) > 80 and page_id:
+                append_notion_blocks(page_id, blocks[80:])
+            print(f"  └ ✅ [노션] 알림 원문 저장 완료: {page_url}")
+            return page_url
+        print(f"  └ ⚠️ [노션] 알림 저장 실패: {res.status_code} - {res.text[:200]}")
+    except Exception as e:
+        print(f"  └ ⚠️ [노션] 알림 저장 중 예외: {e}")
+    return None
+
+
+def send_and_archive(text: str, title: str, category: str = "ntfy 알림") -> bool:
+    """노션에 먼저 저장하고, 그 페이지 링크를 붙여 ntfy로 보낸다. 노션이 실패해도 알림은 보낸다."""
+    page_url = save_notification_to_notion(text, title, category)
+    if page_url:
+        text = f"{text}\n\n🔗 <a href='{page_url}'>노션에서 보기</a>"
+    return send_telegram_message(text, click_url=page_url)
 
 
 # ==============================================================================
@@ -1145,7 +1206,8 @@ def run_intraday_mode(include_ai: bool = False) -> None:
     trigger_title = "장중 실시간 AI 브리핑" if include_ai else "장중 실시간 브리핑"
     report_msg = build_intraday_report(trigger_label=trigger_title, include_ai=include_ai)
     print(report_msg)
-    ok = send_telegram_message(report_msg)
+    now_label = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    ok = send_and_archive(report_msg, f"[{now_label}] {trigger_title}", category="장중 브리핑")
     if ok:
         print("\n✅ 텔레그램 발송 완료!")
     else:
@@ -1899,7 +1961,16 @@ def run_closing_mode() -> None:
     briefing_text = build_compact_telegram_briefing(latest_date, daily_market_eval, turnaround_signals, cross_signals, dual_signals, df_records, notion_url, analyzed_dfs=analyzed_dfs, gdrive_url=gdrive_url)
     print("\n[텔레그램 브리핑 메시지]")
     print(briefing_text)
-    send_telegram_message(briefing_text)
+    # 노션 리포트 페이지 맨 아래에 ntfy로 보낸 브리핑 원문도 붙여 둔다
+    notion_page_id = _notion_page_id_from_url(notion_url) if notion_url else None
+    if notion_page_id:
+        append_notion_blocks(notion_page_id, notification_text_blocks(briefing_text, heading="📲 ntfy 장마감 브리핑 원문"))
+    elif notion_enabled():
+        # 리포트 페이지 생성이 실패했으면 브리핑만이라도 따로 저장
+        notion_url = save_notification_to_notion(briefing_text, f"[{latest_date_str}] 장마감 브리핑", category="장마감 브리핑")
+        if notion_url:
+            briefing_text += f"\n\n🔗 <a href='{notion_url}'>노션에서 보기</a>"
+    send_telegram_message(briefing_text, click_url=notion_url)
 
     # GitHub 자동 커밋·푸시
     auto_git_backup(excel_path, latest_date_str)
@@ -1980,7 +2051,7 @@ def run_daemon_mode() -> None:
                         report_txt = build_intraday_report(
                             trigger_label=f"{hhmm_str} 정기 브리핑" + (" (AI 조언 포함)" if with_ai else ""),
                             include_ai=with_ai)
-                        send_telegram_message(report_txt)
+                        send_and_archive(report_txt, f"[{today_str} {hhmm_str}] 정기 브리핑", category="장중 브리핑")
                         sent_today.append(hhmm_str)
 
             time.sleep(10)
